@@ -1,0 +1,37 @@
+[project]
+name = "grab-multi-agent"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.9",
+    "mypy>=1.13",
+]
+test = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "pytest-httpx>=0.35",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.mypy]
+strict = true
+files = ["orchestrator"]
+
+[tool.pytest.ini_options]
+markers = [
+    "infra: infrastructure/tooling tests",
+    "e2e: end-to-end tests",
+    "adversarial: adversarial scenario tests",
+    "resilience: resilience/chaos tests",
+]
