@@ -1,7 +1,8 @@
 # 02 — Sequence Diagrams
 
-Two end-to-end scenarios, drawn in Mermaid. Render them with any Markdown viewer
-(GitHub, VS Code preview, mermaid.live).
+Two end-to-end scenarios in Mermaid. Render with GitHub, VS Code + Markdown Preview Enhanced, or [mermaid.live](https://mermaid.live).
+
+> **Note on agent loops**: agents run in-process inside the orchestrator, not as separate HTTP services. The diagrams show them as participants for clarity, but there is no network hop between `coordinator` and the agent loops.
 
 ---
 
@@ -14,50 +15,59 @@ sequenceDiagram
     participant O as orchestrator
     participant R as redis
     participant C as classifier
-    participant D as data_agent
-    participant CS as code_search_agent
-    participant OC as oncall_agent
-    participant S as summarizer
-    participant P as postgres
+    participant M as memory
+    participant AL as agent loops (in-process)
+    participant V as verifier
+    participant DB as sqlite/postgres
     participant LLM as OpenAI
 
-    User->>O: POST /chat { question: "why is bookings empty today?" }
-    O->>O: session_id = uuid4()
-    O->>R: SET session:{sid} { question, messages: [] }
-    Note over O: LangGraph: start
+    User->>O: POST /chat { question, idempotency_key }
+    Note over O: middleware: auth → idempotency check → trace_id → input guardrails → rate limit
+    O->>R: SETNX idempotency:{key} (miss → proceed)
+    O->>R: check daily budget counter
+    Note over O: coordinator starts
+
     O->>C: POST /classify { question }
-    C->>LLM: prompt: "route this question"
+    C->>LLM: routing prompt (json_object, T=0)
     LLM-->>C: { track: "investigation", agents: ["data_agent","code_search_agent","oncall_agent","summarizer"] }
-    C-->>O: same JSON
-    O->>R: append decision to session
+    C-->>O: ClassifyResponse
 
-    Note over O: LangGraph: investigation_loop node
+    Note over AL: AgentLoop(data_agent) — prior_context=[]
+    O->>M: POST /search { query, collection: "schemas" }
+    M-->>O: top-k schema snippets
+    AL->>LLM: system prompt + tool list + question
+    LLM-->>AL: tool_call: fake_trino_query(...)
+    AL->>AL: execute tool → observation
+    AL->>LLM: observation
+    LLM-->>AL: final answer
+    Note over O: messages[] += data_agent output
 
-    O->>D: POST /run { session_id, question, prior_messages: [] }
-    D->>LLM: "You are Data Agent…"
-    LLM-->>D: "I queried bookings, returned 0 rows"
-    D-->>O: { agent: "data_agent", output: "…" }
-    O->>R: append to messages[]
+    Note over AL: AgentLoop(code_search_agent) — prior_context=[data_agent]
+    AL->>LLM: system prompt + prior outputs + question
+    LLM-->>AL: tool_call: fake_gitlab_grep(...)
+    AL->>AL: execute tool → observation
+    AL->>LLM: observation
+    LLM-->>AL: final answer
+    Note over O: messages[] += code_search_agent output
 
-    O->>CS: POST /run { session_id, question, prior_messages: [...1 msg] }
-    CS->>LLM: "You are Code Search Agent…"
-    LLM-->>CS: "Pipeline last commit 2d ago; reads from raw.bookings"
-    CS-->>O: { agent: "code_search_agent", output: "…" }
-    O->>R: append to messages[]
+    Note over AL: AgentLoop(oncall_agent) — prior_context=[..., code_search_agent]
+    AL->>LLM: system prompt + prior outputs + question
+    LLM-->>AL: final answer (no tool call)
+    Note over O: messages[] += oncall_agent output
 
-    O->>OC: POST /run { session_id, question, prior_messages: [...2 msgs] }
-    OC->>LLM: "You are On-call Agent…"
-    OC-->>O: { agent: "oncall_agent", output: "Incident INC-991 affected upstream" }
-    O->>R: append to messages[]
+    Note over AL: AgentLoop(summarizer) — prior_context=[all 3 outputs]
+    AL->>LLM: synthesize all findings
+    LLM-->>AL: final answer with citations
 
-    O->>S: POST /run { session_id, question, prior_messages: [...3 msgs] }
-    S->>LLM: "Summarize the agent findings"
-    LLM-->>S: "The bookings table is empty because incident INC-991 …"
-    S-->>O: { output: "final answer" }
-    O->>R: store final
+    O->>V: POST /verify { question, traces, summarizer_output }
+    V->>LLM: judge prompt (gpt-4o)
+    LLM-->>V: { score: 0.87, issues: [] }
+    V-->>O: VerifyResponse
 
-    O->>P: INSERT INTO runs(...)
-    O-->>User: 200 { session_id, final_answer, agents_used, is_reviewed: false }
+    Note over O: output guardrails: citation check, PII scan
+    O->>DB: INSERT INTO runs(...)
+    O->>R: SET idempotency:{key} = cached response (24h TTL)
+    O-->>User: 200 { run_id, trace_id, final_answer, citations, verifier_score, cost_usd }
 ```
 
 ---
@@ -71,43 +81,56 @@ sequenceDiagram
     participant O as orchestrator
     participant R as redis
     participant C as classifier
-    participant E as enhancement_agent
-    participant P as postgres
+    participant AL as agent loops (in-process)
+    participant V as verifier
+    participant DB as sqlite/postgres
     participant LLM as OpenAI
 
     User->>O: POST /chat { question: "add discount_pct column to orders" }
-    O->>R: SET session:{sid}
+    Note over O: middleware chain runs
+    O->>R: check idempotency + budget
+
     O->>C: POST /classify { question }
     C->>LLM: routing prompt
     LLM-->>C: { track: "enhancement", agents: ["enhancement_agent"] }
-    C-->>O: same JSON
+    C-->>O: ClassifyResponse
 
-    Note over O: LangGraph: enhancement_branch node
+    Note over AL: AgentLoop(enhancement_agent) — prior_context=[]
+    AL->>LLM: system prompt + tool list + question
+    LLM-->>AL: tool_call: fake_schema_lookup("orders")
+    AL->>AL: execute tool → schema observation
+    AL->>LLM: schema + question
+    LLM-->>AL: tool_call: fake_ddl_generator(...)
+    AL->>AL: execute tool → DDL observation
+    AL->>LLM: DDL + question
+    LLM-->>AL: EnhancementOutput (structured)
+    Note over O: schema validation on EnhancementOutput
 
-    O->>E: POST /run { session_id, question, prior_messages: [] }
-    E->>LLM: "You are Enhancement Agent. Pretend to draft DDL + MR"
-    LLM-->>E: "ALTER TABLE orders ADD COLUMN discount_pct ... | MR https://gitlab/...123"
-    E-->>O: { output: "..." }
-    O->>R: store
+    O->>V: POST /verify { question, traces, output }
+    V->>LLM: judge prompt
+    LLM-->>V: { score: 0.91, issues: [] }
+    V-->>O: VerifyResponse
 
-    O->>P: INSERT INTO runs(...)
-    O-->>User: 200 { session_id, final_answer, agents_used }
+    O->>DB: INSERT INTO runs(...)
+    O-->>User: 200 { run_id, trace_id, final_answer, citations, verifier_score, cost_usd }
 ```
 
 ---
 
-## What the diagrams reveal about the architecture
+## What the Diagrams Reveal About the Architecture
 
-1. **The orchestrator is the only chatty node.** It talks to Redis, Postgres, the classifier, and every agent. Everyone else has at most one peer.
-2. **OpenAI is called once per agent invocation.** No nested LLM calls, no chaining inside an agent. This keeps reasoning easy.
-3. **Redis is written after every step, not just at the end.** This is what enables LangGraph's resume-on-crash behavior (we won't exercise it in MVP, but the wiring is there).
-4. **Postgres is touched once per session, at the very end.** The orchestrator commits the entire run as one row.
-5. **Agents never talk to each other.** Even though the agents are HTTP services, the graph is a star, not a mesh. Agents only know the orchestrator.
+1. **The orchestrator is the only chatty node.** It talks to Redis, the DB, the classifier, memory, verifier, and all agent loops. Classifier, memory, and verifier each have at most one peer (OpenAI).
+2. **OpenAI is called once per agent step.** No nested LLM calls, no chaining inside the LLM. The loop drives the iteration.
+3. **Memory is queried before the first agent**, not inside the agent loop. This keeps the RAG fetch outside the step budget.
+4. **Idempotency is checked before any work begins.** A replayed request never reaches the LLM.
+5. **Verifier runs once**, after all agents complete. It sees the full trace, not just the final answer.
+6. **Agents never talk to each other.** The flow is a star: coordinator fans out to each agent loop in sequence, each loop fans out to tools and LLM.
 
 ---
 
-## What's NOT shown (and why)
+## What's NOT Shown (and Why)
 
-- **Human review path** — would be a separate `POST /runs/{id}/review` endpoint that flips `is_reviewed=true`. Out of MVP scope; mentioned in the schema for completeness.
-- **Retries / circuit breakers** — every arrow could fail; MVP propagates failures as HTTP 500.
-- **LangGraph internal node transitions** — drawn as `Note over O:` for clarity. The real LangGraph state machine is described in [03-service-orchestrator.md](03-service-orchestrator.md).
+- **SSE streaming** — the orchestrator streams partial answers as `AgentStep` events. The diagrams show the final response for clarity.
+- **Retry/circuit-breaker paths** — every HTTP arrow can fail; retries and breaker state are in `reliability/` modules, not visible in the happy path.
+- **Budget exceeded path** — if an AgentLoop hits `max_steps` or `max_tokens`, it returns `truncated=true`; the summarizer adds a caveat. Not shown to keep the diagram readable.
+- **Human review path** — a `POST /runs/{run_id}/review` endpoint flips `is_reviewed=true`. Out of MVP scope.

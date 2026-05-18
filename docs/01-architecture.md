@@ -3,138 +3,151 @@
 ## High-Level Topology
 
 ```
-                                  ┌─────────────────────────────┐
-                                  │         OpenAI API          │
-                                  │   (gpt-4o-mini, external)   │
-                                  └──────────────▲──────────────┘
-                                                 │
-                          ┌──────────────────────┼───────────────────────┐
-                          │                      │                       │
-                          │   kind cluster (local Kubernetes)            │
-                          │                                              │
-   curl / Postman         │   ┌────────────────────────────────────┐    │
-   POST /chat ───────────▶│   │  orchestrator   (FastAPI + LangGraph) │ │
-                          │   └───────┬────────────────────────┬───┘    │
-                          │           │ POST /run              │        │
-                          │           ▼                        ▼        │
-                          │   ┌──────────────┐         ┌──────────────┐ │
-                          │   │  classifier  │         │ enhancement_ │ │
-                          │   │              │         │   agent      │ │
-                          │   └──────────────┘         └──────────────┘ │
-                          │                                              │
-                          │   ┌──────────────┐  ┌──────────────┐         │
-                          │   │  data_agent  │  │ code_search_ │         │
-                          │   │              │  │   agent      │         │
-                          │   └──────────────┘  └──────────────┘         │
-                          │                                              │
-                          │   ┌──────────────┐  ┌──────────────┐         │
-                          │   │ oncall_agent │  │  summarizer  │         │
-                          │   └──────────────┘  └──────────────┘         │
-                          │                                              │
-                          │   ┌──────────────┐  ┌──────────────┐         │
-                          │   │    redis     │  │   postgres   │         │
-                          │   │ (sessions)   │  │ (run history)│         │
-                          │   └──────────────┘  └──────────────┘         │
-                          └──────────────────────────────────────────────┘
+                       ┌────────────────────────────────┐
+                       │   Client (CLI / curl / Slack)  │
+                       └───────────────┬────────────────┘
+                                       │ POST /chat  (SSE)
+                                       │ Authorization: Bearer …
+                                       │ Idempotency-Key: …
+                                       ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│                        Orchestrator  (FastAPI)                            │
+│                                                                           │
+│  Middleware chain:                                                        │
+│    auth → idempotency → trace_id → input_guardrails → rate_limit         │
+│                                                                           │
+│  ┌───────────────────────────────────────────────────────────────────┐   │
+│  │  Run Coordinator                                                  │   │
+│  │    1. Daily cost gate                                             │   │
+│  │    2. Call Classifier  (HTTP, with retry + circuit breaker)       │   │
+│  │    3. For each agent in plan → run AgentLoop sequentially         │   │
+│  │    4. Verifier pass on summarizer output                          │   │
+│  │    5. Output guardrails → persist run → emit trace                │   │
+│  └────────────────────────┬──────────────────────────────────────────┘   │
+│                           │                                               │
+│  ┌────────────────────────▼──────────────────────────────────────────┐   │
+│  │  AgentLoop  (in-process, one instance per agent invocation)       │   │
+│  │    - tools allowlist (per agent)                                  │   │
+│  │    - max_steps / max_tokens / max_wall_seconds                    │   │
+│  │    - approval gate for dangerous tools                            │   │
+│  │    - emits AgentStep spans to OTel                                │   │
+│  └───────────────────────────────────────────────────────────────────┘   │
+│                                                                           │
+│  Cross-cutting: OTel exporter, structlog, Prometheus /metrics             │
+└──────────────┬────────────────────┬─────────────────────┬────────────────┘
+               │ HTTP               │ HTTP                │ HTTP
+               ▼                    ▼                     ▼
+      ┌─────────────────┐  ┌──────────────────┐  ┌──────────────────┐
+      │  Classifier Svc │  │  Memory Service  │  │  Verifier Svc    │
+      │  (FastAPI)      │  │  (FastAPI +      │  │  (FastAPI)       │
+      │  JSON-mode, T=0 │  │   chromadb)      │  │  LLM-as-judge    │
+      └────────┬────────┘  └────────┬─────────┘  └────────┬─────────┘
+               │                   │                      │
+               └───────────────────┼──────────────────────┘
+                                   ▼
+                           ┌──────────────┐
+                           │   OpenAI     │
+                           └──────────────┘
+
+Sidecar services:
+┌────────────────────┐  ┌──────────────────┐  ┌──────────────────┐
+│  SQLite / Postgres │  │  Redis           │  │  Jaeger (OTel)   │
+│  (runs, anns…)     │  │  (idempotency,   │  │  localhost:16686  │
+│                    │  │   rate, budget)  │  │                  │
+└────────────────────┘  └──────────────────┘  └──────────────────┘
 ```
+
+---
 
 ## Service Boundaries
 
-Each service is a single FastAPI app, packaged as its own Docker image, deployed as its own k8s `Deployment` with a `ClusterIP` Service in front.
-
-### `orchestrator` — the only service that knows the graph
+### `orchestrator` — the front door and brain
 
 **Responsibilities**
-- Accept user requests at `POST /chat`
-- Construct & persist a `SessionState` in Redis
-- Run the LangGraph state machine
-- Make HTTP calls to other services
-- Write the completed run to Postgres
-- Return the final answer
+- HTTP entrypoint (`POST /chat`, SSE streaming)
+- Middleware: auth, idempotency, trace_id, input guardrails, rate limiting
+- Run lifecycle: cost gate → classify → agent loops → verify → persist
+- Owns `AgentLoop` (in-process) for all specialist agents
+- Writes to SQLite/Postgres (`runs` table); only service touching the DB
 
-**Does NOT**
-- Call OpenAI directly (delegated to classifier/agents)
-- Know how individual agents produce results
+**Agent loops run in-process** (not as separate HTTP services). Agents are Python objects, not pods. This avoids network hops on the hot path while keeping the agent abstraction clean.
 
-**Dependencies**: Redis, Postgres, every agent service.
+**Dependencies**: Classifier, Memory, Verifier, Redis, SQLite/Postgres.
 
 ---
 
 ### `classifier` — LLM-backed routing
 
 **Responsibilities**
-- Accept `POST /classify` with the user question
-- Send a single OpenAI prompt asking for a JSON routing decision
-- Return `{ track, agents[] }`
+- `POST /classify` — accepts a question, returns a routing plan
+- Single OpenAI call with `json_object` mode + `temperature=0`
+- Returns `{ track, agents[] }`
 
-**Why it's a service, not a function**
-This is the part of the system that decides everything else. Isolating it means:
-- The routing prompt can be updated independently
-- A future "Classifier v2" with retrieval can replace it without touching the orchestrator
+**Why it's a service**: The routing prompt is the fastest-evolving artifact in this kind of system. Keeping it isolated means a Classifier v2 (with RAG, confidence scores, A/B testing) can replace it without touching the orchestrator.
 
 **Dependencies**: OpenAI.
 
 ---
 
-### `enhancement_agent`, `data_agent`, `code_search_agent`, `oncall_agent` — symmetric stubs
-
-All four expose the same contract: `POST /run`. Each:
-- Receives `{ session_id, question, prior_messages[] }`
-- Sends ONE prompt to OpenAI describing its role:
-  > *"You are the Data Agent. The user asks: '\{question\}'. Pretend you queried the warehouse. In 3 sentences, describe what you found."*
-- Returns `{ agent_name, output }`
-
-The only thing distinguishing them is the **role description in their system prompt**. This is intentional — it shows the *shape* of multi-agent systems without us pretending to implement five different specialist skills.
-
-**Dependencies**: OpenAI.
-
----
-
-### `summarizer` — the final synthesis step
+### `memory` — shared vector store
 
 **Responsibilities**
-- Receive `{ session_id, question, prior_messages[] }`
-- Send the question + all prior agent outputs to OpenAI
-- Ask: *"Write a final answer combining the agent findings."*
-- Return `{ output }`
+- `POST /search` — semantic search over 3 collections: `runbook`, `schemas`, `incidents`
+- `POST /index` — add documents to a collection
+- Backed by chromadb (local disk, swappable to hosted)
 
-Structurally identical to the other agents, but its prompt is special-cased because it operates on outputs, not on the original question.
+**Why it's a service**: Chromadb is stateful and shared across runs. Isolating it means swapping to a hosted vector DB (Pinecone, Weaviate) is a one-line URL change.
 
-**Dependencies**: OpenAI.
-
----
-
-### `redis` — session/checkpoint store
-
-Used by:
-- LangGraph's `RedisSaver` checkpointer (persists the graph state between node executions, enables resume-on-crash)
-- Storing the `messages[]` array that accumulates across the run
-
-Key schema:
-```
-session:{session_id}              → JSON SessionState
-langgraph:checkpoint:{thread_id}  → managed by langgraph
-```
+**Dependencies**: chromadb, OpenAI (for embeddings).
 
 ---
 
-### `postgres` — durable run history
+### `verifier` — LLM-as-judge
 
-Used only by the orchestrator. One table for MVP:
+**Responsibilities**
+- `POST /verify` — receives `(question, agent_traces, summarizer_output)`
+- Returns `{ score: 0..1, issues: [...] }`
+- Score < 0.6 → response is flagged in `ChatResponse.verifier_score`
+
+**Why it's a service**: Isolating the verifier makes A/B testing verifier prompts (or swapping the judge model) trivial without redeploying the orchestrator.
+
+**Dependencies**: OpenAI (`gpt-4o` — judging is harder than generating).
+
+---
+
+### `redis` — shared key-value store
+
+Used for:
+- **Idempotency**: `SETNX` on `idempotency:{key}` with 24h TTL
+- **Rate limiting**: sliding window counters per session
+- **Daily budget**: `tenant:{id}:tokens:{YYYY-MM-DD}` counters
+
+No LangGraph checkpointing — the new design does not use LangGraph.
+
+---
+
+### SQLite / Postgres — durable run history
+
+Owned exclusively by the orchestrator. Schema:
 
 ```sql
 CREATE TABLE runs (
-  session_id   UUID PRIMARY KEY,
-  question     TEXT NOT NULL,
-  track        TEXT NOT NULL,
-  agents_used  TEXT[] NOT NULL,
-  final_answer TEXT NOT NULL,
-  is_reviewed  BOOLEAN NOT NULL DEFAULT FALSE,
-  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  run_id        TEXT PRIMARY KEY,
+  session_id    TEXT NOT NULL,
+  question      TEXT NOT NULL,
+  track         TEXT NOT NULL,
+  agents_used   TEXT NOT NULL,   -- JSON array
+  final_answer  TEXT NOT NULL,
+  citations     TEXT NOT NULL,   -- JSON array
+  verifier_score REAL NOT NULL,
+  truncated     INTEGER NOT NULL DEFAULT 0,
+  cost_usd      REAL NOT NULL,
+  is_reviewed   INTEGER NOT NULL DEFAULT 0,
+  created_at    TEXT NOT NULL
 );
 ```
 
-In production this is where annotations, edits, and human review would live (mirroring Grab's trust loop). MVP just records the run.
+Default: `STORAGE_DSN=sqlite:///./runs.db`. Swap to `postgresql://...` with no code changes.
 
 ---
 
@@ -142,60 +155,64 @@ In production this is where annotations, edits, and human review would live (mir
 
 | Decision | Reason |
 |---|---|
-| Orchestrator owns LangGraph | Centralizing state-machine logic; agents stay stateless |
-| Agents are HTTP services, not in-process functions | Mirrors blog's "specialist agents over monolith" — independently deployable, scalable, version-able |
-| Classifier separated from orchestrator | The routing prompt is the most-evolved artifact in this kind of system; deserves its own deploy lifecycle |
-| Redis between orchestrator nodes | LangGraph needs a checkpointer; Redis is the canonical choice |
-| Postgres only on orchestrator | Single writer; agents are stateless |
-| Shared `contracts.py` package | One source of truth for the Pydantic message types every service speaks |
+| Agent loops in-process | Hot path; rich Python objects (tool results, spans) flow freely; no serialization overhead |
+| Classifier as service | Fastest-evolving prompt; needs independent deploy lifecycle |
+| Memory as service | Stateful (chromadb on disk); shared across concurrent runs; swap-to-hosted story |
+| Verifier as service | A/B test the judge independently without redeploying orchestrator |
+| Redis for idempotency/rate/budget | Atomic operations (`SETNX`, `INCR`); shared across multiple orchestrator replicas |
+| Single writer to DB | Simplicity; agents are stateless |
 
 ## Data Flow Patterns
 
-There are two flows:
+### Enhancement track
 
-### Enhancement track (single agent)
 ```
-user → orchestrator → classifier → orchestrator → enhancement_agent → orchestrator → user
-                                       ▲                                  │
-                                       └── writes run to postgres ←───────┘
-```
-
-### Investigation track (multi-agent chain)
-```
-user → orchestrator → classifier → orchestrator
-                                   │
-                                   ├──▶ data_agent ──▶ orchestrator (appends to messages[])
-                                   ├──▶ code_search_agent ──▶ orchestrator
-                                   ├──▶ oncall_agent ──▶ orchestrator
-                                   └──▶ summarizer ──▶ orchestrator
-                                                          │
-                                                          ▼
-                                                       user + postgres
+user → orchestrator middleware → coordinator
+  → classifier (HTTP)
+  → AgentLoop(enhancement_agent) [in-process]
+      → tools (fake DDL, fake MR)
+      → OpenAI
+  → verifier (HTTP)
+  → persist + respond
 ```
 
-The classifier's output decides which agents to invoke and in what order. The orchestrator's LangGraph node is essentially:
-```python
-for agent_name in classifier_output.agents:
-    result = await call_agent(agent_name, state)
-    state.messages.append(result)
+### Investigation track
+
 ```
+user → orchestrator middleware → coordinator
+  → classifier (HTTP)
+  → AgentLoop(data_agent)        [in-process, sees prior=[]]
+      → tools (fake_trino_query, fake_schema_lookup)
+  → AgentLoop(code_search_agent) [in-process, sees prior=[data_agent output]]
+      → tools (fake_gitlab_grep)
+  → AgentLoop(oncall_agent)      [in-process, sees prior=[...2 outputs]]
+      → tools (fake_incident_search)
+  → AgentLoop(summarizer)        [in-process, sees prior=[...3 outputs]]
+  → verifier (HTTP)
+  → persist + respond
+```
+
+Agents run **sequentially**. Each sees the accumulated outputs of all agents that ran before it. This is the chain of reasoning that makes the investigation coherent.
 
 ## Cross-Cutting Concerns
 
-| Concern | How MVP handles it |
+| Concern | How it's handled |
 |---|---|
-| Authentication | None — local only |
-| Secrets | k8s `Secret` for `OPENAI_API_KEY`, mounted as env var |
-| Logging | Structured JSON to stdout; `kubectl logs` reads them |
-| Tracing | Optional `LANGSMITH_API_KEY` env var; works without |
-| Retries | None (MVP) |
-| Rate limiting | None (MVP) |
-| Idempotency | Session ID is client-supplied OR orchestrator-generated UUID |
+| Authentication | Bearer token middleware; single shared secret (`API_KEY` env var) |
+| Secrets | `.env` file for local dev; Docker compose `env_file` |
+| Logging | structlog → JSON to stdout; every line carries `trace_id`, `run_id`, `agent` |
+| Tracing | OTel spans exported to local Jaeger at `http://jaeger:4317` |
+| Metrics | Prometheus client at `/metrics` |
+| Retries | Exponential backoff + jitter; max 3 attempts; 429/5xx/connection errors only |
+| Circuit breakers | pybreaker on OpenAI + classifier + memory + verifier |
+| Timeouts | LLM: 60s; agent total: 300s; classifier: 10s; memory: 5s; verifier: 30s |
+| Idempotency | Redis `SETNX`; same key within 24h returns cached response, no new LLM calls |
+| Backpressure | Reject new runs with `503` if pending queue > 50 |
 
 ## Design Decisions Worth Highlighting
 
-1. **OpenAI is the only "logic"** — every "skill" is a single prompt. This keeps the demo believable without implementing anything domain-specific.
-2. **`kind` over `minikube`** — faster startup, native Docker integration, easier image loading via `kind load docker-image`.
-3. **No mesh, no gateway, no Ingress** — port-forward the orchestrator. Saves complexity that doesn't teach anything.
-4. **Shared base image** — every service inherits from one `Dockerfile.base` with FastAPI + OpenAI + Pydantic. Each service Dockerfile is 4 lines.
-5. **Symmetric agent code** — the 5 agent services share 90% of their code. Differences live in `prompts/{agent_name}.txt`. This makes the architecture visible without code duplication noise.
+1. **No LangGraph.** The original v1 design used LangGraph for the state machine. The v2 design replaces it with a straightforward `AgentLoop` class and a `RunCoordinator`. LangGraph added complexity (Redis checkpointing, graph wiring) without teaching anything new at this scale.
+2. **`docker-compose` over `kind`.** No Kubernetes. Saves 20 minutes of cluster setup and keeps the focus on the application patterns.
+3. **SQLite by default, Postgres by config.** Anyone can run this on a laptop with no extra installs. Production swap is one env var.
+4. **Symmetric agent configs.** The five agent "services" are now five `AgentConfig` objects in `orchestrator/app/agents.py`. The only meaningful difference between them is the system prompt and tool allowlist.
+5. **Verifier score in the response.** Users and operators see `verifier_score` and `citations` in every response. This surfaces the quality signal directly, rather than hiding it in logs.

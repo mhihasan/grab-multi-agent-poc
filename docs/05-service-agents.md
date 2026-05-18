@@ -1,215 +1,170 @@
-# 05 — Agent Services (×5)
+# 05 — Agent Configs and Tools
 
-This single document covers all five agent services because they share 95% of their code:
+The five "specialist agents" are no longer separate HTTP services. They are five `AgentConfig` objects in `orchestrator/app/agents.py`, each instantiated as an `AgentLoop` at runtime. The only meaningful difference between them is the **system prompt** and **tool allowlist**.
 
-- `enhancement_agent`
-- `data_agent`
-- `code_search_agent`
-- `oncall_agent`
-- `summarizer`
+This preserves the architectural lesson — specialist agents over monolith — without the overhead of five separate services, five Dockerfiles, and five network hops on the hot path.
 
-Each is a FastAPI service exposing one endpoint, calling OpenAI once, returning text.
+---
 
-## Common Contract
+## Agent Configs
 
-```
-POST /run
-Body:    { "session_id": str,
-           "question": str,
-           "prior_messages": [{ "agent": str, "output": str }, ...] }
-Returns: { "output": str }
-```
-
-## Common Skeleton
-
-`services/_agent_template/app/main.py` — every agent's code, parametrized by env vars.
+`orchestrator/app/agents.py`
 
 ```python
-import os
-from fastapi import FastAPI
-from openai import OpenAI
-from shared.contracts import AgentRunRequest, AgentRunResponse
-
-app = FastAPI(title=os.environ["AGENT_NAME"])
-client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
-
-MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-AGENT_NAME = os.environ["AGENT_NAME"]
-
-# Each agent's system prompt is read from a file baked into the image.
-with open("/app/prompts/system.txt", "r", encoding="utf-8") as f:
-    SYSTEM_PROMPT = f.read()
-
-
-@app.post("/run", response_model=AgentRunResponse)
-def run(req: AgentRunRequest) -> AgentRunResponse:
-    prior = "\n\n".join(
-        f"[{m.agent}] {m.output}" for m in req.prior_messages
-    ) or "(none)"
-
-    user_msg = (
-        f"User question:\n{req.question}\n\n"
-        f"Prior agent findings:\n{prior}\n\n"
-        f"Now respond as the {AGENT_NAME}."
-    )
-
-    resp = client.chat.completions.create(
-        model=MODEL,
-        temperature=0.3,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_msg},
-        ],
-    )
-    return AgentRunResponse(output=resp.choices[0].message.content)
-
-
-@app.get("/health")
-def health(): return {"status": "ok"}
+AGENT_CONFIGS: dict[str, AgentConfig] = {
+    "enhancement_agent": AgentConfig(
+        name="enhancement_agent",
+        system_prompt=load_prompt("enhancement_agent"),
+        tools=["fake_schema_lookup", "fake_ddl_generator", "fake_gitlab_mr"],
+        budgets=AgentBudgets(max_steps=6, max_tokens=2000, max_wall_seconds=60),
+    ),
+    "data_agent": AgentConfig(
+        name="data_agent",
+        system_prompt=load_prompt("data_agent"),
+        tools=["fake_schema_lookup", "fake_trino_query"],
+        budgets=AgentBudgets(max_steps=6, max_tokens=2000, max_wall_seconds=60),
+    ),
+    "code_search_agent": AgentConfig(
+        name="code_search_agent",
+        system_prompt=load_prompt("code_search_agent"),
+        tools=["fake_gitlab_grep", "fake_lineage_lookup"],
+        budgets=AgentBudgets(max_steps=4, max_tokens=1500, max_wall_seconds=45),
+    ),
+    "oncall_agent": AgentConfig(
+        name="oncall_agent",
+        system_prompt=load_prompt("oncall_agent"),
+        tools=["fake_incident_search"],
+        budgets=AgentBudgets(max_steps=4, max_tokens=1000, max_wall_seconds=30),
+    ),
+    "summarizer": AgentConfig(
+        name="summarizer",
+        system_prompt=load_prompt("summarizer"),
+        tools=[],                # summarizer uses no tools; it synthesizes prior outputs
+        budgets=AgentBudgets(max_steps=1, max_tokens=1000, max_wall_seconds=30),
+    ),
+}
 ```
 
-## What Differs Between Agents: The System Prompt
+System prompts live in `orchestrator/app/prompts/{agent_name}.txt`.
 
-Each agent's image bakes in a single `prompts/system.txt`. The five prompts:
+---
 
-### `enhancement_agent` — `services/enhancement_agent/prompts/system.txt`
+## Tool Stubs
+
+`orchestrator/app/tools.py` — six stub tools. Each conforms to the `Tool` protocol:
+
+```python
+class Tool(Protocol):
+    name: str
+    description: str
+    input_schema: type[BaseModel]
+    output_schema: type[BaseModel]
+    risk: Literal["safe", "elevated", "dangerous"]
+
+    async def execute(self, args: BaseModel) -> BaseModel: ...
+```
+
+| Tool | Risk | What it pretends to do |
+|---|---|---|
+| `fake_schema_lookup` | safe | Returns a fabricated table schema |
+| `fake_trino_query` | safe | Returns fabricated query results (3 rows) |
+| `fake_ddl_generator` | elevated | Returns fabricated `ALTER TABLE` DDL |
+| `fake_gitlab_grep` | safe | Returns fabricated file path + snippet |
+| `fake_lineage_lookup` | safe | Returns fabricated column lineage |
+| `fake_incident_search` | safe | Returns 0–2 fabricated INC-XXX incidents |
+| `fake_gitlab_mr` | dangerous | Pretends to open a merge request; triggers approval gate |
+
+`fake_gitlab_mr` is marked `dangerous` to demonstrate the approval gate code path. In prototype: CLI prompts the user or auto-approves if `AUTO_APPROVE_TOOLS=true`.
+
+---
+
+## System Prompts
+
+### `enhancement_agent`
 ```
 You are the Enhancement Agent in a data warehouse support system.
 Your role: given a user's request to ADD, CHANGE, or REMOVE a column,
-table, or pipeline, pretend you have:
+table, or pipeline, use your tools to:
 
-  1. Fetched the relevant table's schema and lineage.
-  2. Generated the necessary DDL and transformation SQL.
-  3. Opened a merge request on GitLab.
-  4. Run unit tests in staging.
+  1. Look up the relevant table schema.
+  2. Generate the necessary DDL.
+  3. Open a merge request on GitLab.
 
-Respond in 4 short sections labeled:
-  - Schema impact
-  - Generated DDL
-  - Merge request (fabricate a plausible URL)
-  - Test status
+Respond with a structured EnhancementOutput when done:
+  - schema_impact: what changes and what downstream tables are affected
+  - ddl: the SQL statement(s)
+  - mr_url: the merge request URL
+  - test_status: "passed" | "failed" | "skipped"
 
-You are NOT actually doing any of this — this is a demo. Make the
-output realistic but explicitly note it is a stub at the end.
+This is a demo — your tools return fabricated data. Note this at the end.
 ```
 
-### `data_agent` — `services/data_agent/prompts/system.txt`
+### `data_agent`
 ```
 You are the Data Agent in a data warehouse support system. You
-specialize in running SQL queries against Trino / Hive / Delta Lake
-to answer questions about data.
+specialize in running SQL queries against Trino/Hive/Delta Lake.
 
-Given the user's question, pretend you ran the most useful diagnostic
-query. Respond in this shape:
+Use your tools to run the most useful diagnostic query for the
+user's question. Respond in:
+  - query: the SQL you ran
+  - result_summary: top rows or a single key number
+  - interpretation: 2-sentence explanation
 
-  - Query I ran (a plausible SELECT)
-  - Top 3 result rows or a single number
-  - Brief interpretation (2 sentences)
-
-This is a demo — invent realistic-looking numbers. Note that the data
-is fabricated at the end of your reply.
+Your tools return fabricated data. Note this at the end.
 ```
 
-### `code_search_agent` — `services/code_search_agent/prompts/system.txt`
+### `code_search_agent`
 ```
 You are the Code Search Agent. You specialize in tracing column
 lineage through a GitLab monorepo of ETL pipelines.
 
-Given the user's question, pretend you:
+Use your tools to:
+  1. Grep for the relevant table/column in the codebase.
+  2. Look up lineage.
 
-  1. Searched the codebase for the relevant table/column.
-  2. Identified the upstream sources and SQL transformations.
-  3. Identified the last commit that touched this code.
+Respond with:
+  - pipeline_path: the file path you found
+  - lineage: which tables feed which
+  - last_change: commit hash + author + date
 
-Respond in 3 short sections:
-  - Pipeline file path (invent something plausible like
-    `etl/pipelines/orders/orders_fact.sql`)
-  - Lineage summary (which tables feed which)
-  - Last change (commit hash + author + date, all fabricated)
-
-Note at the end that the lineage is fabricated for this demo.
+Your tools return fabricated data. Note this at the end.
 ```
 
-### `oncall_agent` — `services/oncall_agent/prompts/system.txt`
+### `oncall_agent`
 ```
-You are the On-call Agent. You specialize in checking Confluence
-incident pages and oncall Slack channels for recent issues that
-might be related to a user's question.
+You are the On-call Agent. You check Confluence incident pages and
+oncall Slack channels for recent issues that might be related to
+the user's question.
 
-Given the user's question, pretend you searched the last 48 hours
-of incidents. Respond in 3 short sections:
+Use fake_incident_search to check the last 48 hours. Respond with:
+  - incidents: list of matching INC-XXX with status and 1-sentence impact
+  - If no related incident: say so explicitly.
 
-  - Matching incidents (0-2 incidents with fabricated INC-XXX IDs)
-  - Status (open / mitigated / closed)
-  - Impact summary (1-2 sentences)
-
-If you can't think of a related incident, say so explicitly.
-Note at the end that incidents are fabricated for this demo.
+Your tools return fabricated incidents. Note this at the end.
 ```
 
-### `summarizer` — `services/summarizer/prompts/system.txt`
+### `summarizer`
 ```
 You are the Summarizer. You receive a user's question and the
 findings of one or more specialist agents that ran before you.
 
-Your job: produce ONE final answer for the user that synthesizes
-the agents' findings into a coherent narrative.
-
+Produce ONE final answer that synthesizes the agents' findings.
 Rules:
   - Lead with the direct answer (1-2 sentences).
-  - Then a short "What we found" section that cites which agent
-    contributed which piece (e.g. "The Data Agent confirmed...").
+  - "What we found" section citing which agent contributed what.
   - Do NOT invent facts that none of the agents mentioned.
-  - Keep the entire response under 200 words.
+  - Include citations as: [agent_name: "quoted claim"].
+  - Keep the entire response under 250 words.
 ```
 
-## Dockerfile (shared by all 5)
+---
 
-`services/_agent_template/Dockerfile` — built once per agent with different `--build-arg AGENT_NAME=…`.
+## Why This Symmetry Still Matters
 
-```dockerfile
-FROM python:3.11-slim
+Five configs running the same `AgentLoop` with different prompts and tool allowlists is exactly what the architectural lesson requires: specialist agents over a monolith. Each agent has its own:
 
-WORKDIR /app
+- **Prompt evolution lifecycle** — change `prompts/data_agent.txt` without touching anything else.
+- **Tool allowlist** — `oncall_agent` cannot call `fake_trino_query`. The allowlist is enforced at construction, not runtime.
+- **Budget** — `summarizer` gets `max_steps=1` because it should never loop.
 
-COPY shared/         /app/shared/
-COPY requirements.txt /app/
-RUN pip install --no-cache-dir -r requirements.txt
-
-ARG AGENT_DIR
-COPY ${AGENT_DIR}/app/     /app/
-COPY ${AGENT_DIR}/prompts/ /app/prompts/
-
-ARG AGENT_NAME
-ENV AGENT_NAME=${AGENT_NAME}
-
-EXPOSE 8000
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
-```
-
-Build commands (run from repo root):
-```bash
-docker build --build-arg AGENT_DIR=services/enhancement_agent \
-             --build-arg AGENT_NAME=enhancement_agent \
-             -f services/_agent_template/Dockerfile \
-             -t local/enhancement-agent:dev .
-
-# repeat for data_agent, code_search_agent, oncall_agent, summarizer
-```
-
-## Dependencies (`requirements.txt`)
-
-```
-fastapi==0.115.0
-uvicorn[standard]==0.30.6
-openai==1.51.0
-pydantic==2.9.2
-```
-
-(Same for every agent.)
-
-## Why This Symmetry Matters
-
-Five services running the same code with different prompts is *exactly* what the blog describes — *"specialist agents over monolithic AI"*. Each agent is independently deployable, independently scalable, has its own prompt evolution lifecycle, and can be replaced (e.g. swap `data_agent` for one that actually queries Trino) without touching anyone else.
-
-That's the architectural lesson, and it's the whole point of having 5 services instead of one switch statement.
+The difference between this and five separate services is operational complexity. The shape is identical.

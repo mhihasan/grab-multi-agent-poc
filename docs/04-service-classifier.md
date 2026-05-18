@@ -1,17 +1,18 @@
 # 04 — Service: Classifier
 
-The single most important service to get right in this kind of system. It decides what happens next.
+The single most important service to get right. It decides everything that happens next.
 
 ## Responsibilities
 
 - One endpoint: `POST /classify`
-- Single OpenAI call
-- Strict JSON output parsing
+- Single OpenAI call, `json_object` mode, `temperature=0`
+- Returns `{ track, agents[] }`
 
 ## Public Contract
 
 ```
 POST /classify
+Headers: Authorization: Bearer <API_KEY>
 Body:    { "question": str }
 Returns: { "track": "enhancement" | "investigation",
            "agents": [str, ...] }
@@ -19,65 +20,16 @@ Returns: { "track": "enhancement" | "investigation",
 
 ## How It Decides
 
-A single prompt with two examples. We ask OpenAI to choose between the two tracks
-and return the agent sequence. **The classifier never invokes agents — it only describes the plan.**
+A single system prompt with few-shot examples. The classifier asks OpenAI to:
 
-## Implementation
+1. Choose `track`: `enhancement` (user wants a schema/pipeline change) or `investigation` (user wants to understand something).
+2. Return `agents[]`: the ordered list of agent names to invoke. For investigation, it selects from `data_agent`, `code_search_agent`, `oncall_agent`, and must end with `summarizer`. For enhancement, always `["enhancement_agent"]`.
 
-`services/classifier/app/main.py`
+**The classifier never invokes agents — it only returns the plan.**
+
+## Implementation Sketch
 
 ```python
-import os
-import json
-from fastapi import FastAPI, HTTPException
-from openai import OpenAI
-from shared.contracts import ClassifyRequest, ClassifyResponse
-
-app = FastAPI(title="classifier")
-client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
-
-MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-
-SYSTEM_PROMPT = """You are a routing classifier for a data warehouse support system.
-
-Given a user question, decide:
-
-1. `track`: one of
-   - "enhancement"      → the user wants to add/change/remove a column,
-                          table, or pipeline (a code change).
-   - "investigation"    → the user wants to understand why something is
-                          happening: missing data, weird values, slow
-                          queries, incident impact, lineage, etc.
-
-2. `agents`: an ordered list of agent names to invoke.
-   - For "enhancement", always return exactly: ["enhancement_agent"].
-   - For "investigation", select from: "data_agent",
-     "code_search_agent", "oncall_agent", and ALWAYS end with
-     "summarizer". Order them in the most useful sequence for the
-     specific question.
-
-Output strict JSON only. Schema:
-{ "track": "...", "agents": ["...", ...] }
-
-Examples
-========
-
-Question: "Add a column `discount_pct` to the orders table"
-Answer:
-{ "track": "enhancement", "agents": ["enhancement_agent"] }
-
-Question: "Why are there no rows in bookings_fact for today?"
-Answer:
-{ "track": "investigation",
-  "agents": ["data_agent", "code_search_agent", "oncall_agent", "summarizer"] }
-
-Question: "What does the column `is_zombie` mean in trips?"
-Answer:
-{ "track": "investigation",
-  "agents": ["code_search_agent", "data_agent", "summarizer"] }
-"""
-
-
 @app.post("/classify", response_model=ClassifyResponse)
 def classify(req: ClassifyRequest) -> ClassifyResponse:
     resp = client.chat.completions.create(
@@ -91,42 +43,36 @@ def classify(req: ClassifyRequest) -> ClassifyResponse:
     )
     raw = resp.choices[0].message.content
     try:
-        parsed = json.loads(raw)
-        return ClassifyResponse(**parsed)
+        return ClassifyResponse(**json.loads(raw))
     except (json.JSONDecodeError, ValueError) as e:
         raise HTTPException(500, f"Classifier returned invalid JSON: {raw!r}") from e
-
-
-@app.get("/health")
-def health(): return {"status": "ok"}
 ```
 
-## Dependencies (`requirements.txt`)
+## Why `response_format={"type":"json_object"}` is Required
 
-```
-fastapi==0.115.0
-uvicorn[standard]==0.30.6
-openai==1.51.0
-pydantic==2.9.2
-```
+Without it, OpenAI sometimes wraps JSON in prose ("Sure, here's the plan: { ... }"). With `json_object` mode plus `temperature=0`, the model is deterministic and produces parseable JSON every time. This is the single non-obvious LLM detail in the classifier.
 
 ## Environment Variables
 
 | Var | Required | Example |
 |---|---|---|
 | `OPENAI_API_KEY` | yes | `sk-...` |
-| `OPENAI_MODEL`   | no  | `gpt-4o-mini` |
+| `API_KEY` | yes | `local-dev-key` |
+| `OPENAI_MODEL` | no | `gpt-4o-mini` |
 
-## Why `response_format={"type":"json_object"}` is required
-
-Without it, OpenAI sometimes returns prose around the JSON ("Sure, here's the plan: { ... }"). With `json_object` mode plus `temperature=0`, the model is deterministic and produces parseable JSON every time. This is the single non-obvious detail in the whole classifier.
-
-## Why this is its own service
+## Why This Is Its Own Service
 
 In production this is where you'd:
 - Swap in a retrieval-augmented classifier (look up similar past questions)
-- Maintain a list of "known patterns" and only call the LLM for novel ones
-- Add a confidence score and fall back to human routing
-- A/B test classifier prompts
+- Maintain a cache of known patterns and only call the LLM for novel ones
+- Add a confidence score and fall back to human routing below threshold
+- A/B test classifier prompts without touching the orchestrator
 
-Keeping it isolated means none of that touches the orchestrator.
+Keeping it isolated means none of that requires a redeployment of anything else.
+
+## Reliability
+
+The orchestrator calls the classifier with:
+- 10s timeout
+- Retry on 429/5xx (max 3, exponential backoff)
+- Circuit breaker (trips at >50% error rate over 30s window; open state returns cached last-known response or 503)
