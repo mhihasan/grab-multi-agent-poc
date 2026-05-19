@@ -1,0 +1,42 @@
+{
+  "bookings_fact": {
+    "columns": [
+      {"name": "booking_id", "type": "VARCHAR", "nullable": false},
+      {"name": "driver_id", "type": "VARCHAR", "nullable": false},
+      {"name": "passenger_id", "type": "VARCHAR", "nullable": false},
+      {"name": "created_at", "type": "TIMESTAMP", "nullable": false},
+      {"name": "amount", "type": "DECIMAL", "nullable": true},
+      {"name": "discount_pct", "type": "DECIMAL", "nullable": true},
+      {"name": "status", "type": "VARCHAR", "nullable": false}
+    ]
+  },
+  "drivers_dim": {
+    "columns": [
+      {"name": "driver_id", "type": "VARCHAR", "nullable": false},
+      {"name": "name", "type": "VARCHAR", "nullable": false},
+      {"name": "joined_at", "type": "DATE", "nullable": false}
+    ]
+  },
+  "passengers_dim": {
+    "columns": [
+      {"name": "passenger_id", "type": "VARCHAR", "nullable": false},
+      {"name": "email", "type": "VARCHAR", "nullable": true},
+      {"name": "created_at", "type": "TIMESTAMP", "nullable": false}
+    ]
+  },
+  "fare_adjustments_fact": {
+    "columns": [
+      {"name": "adjustment_id", "type": "VARCHAR", "nullable": false},
+      {"name": "booking_id", "type": "VARCHAR", "nullable": false},
+      {"name": "adjusted_at", "type": "TIMESTAMP", "nullable": false},
+      {"name": "delta_amount", "type": "DECIMAL", "nullable": false}
+    ]
+  },
+  "daily_summary": {
+    "columns": [
+      {"name": "date", "type": "DATE", "nullable": false},
+      {"name": "total_bookings", "type": "BIGINT", "nullable": false},
+      {"name": "total_revenue", "type": "DECIMAL", "nullable": false}
+    ]
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "bookings_fact": {
+    "upstream": ["fare_adjustments_fact", "drivers_dim", "passengers_dim"],
+    "downstream": ["daily_summary"]
+  },
+  "fare_adjustments_fact": {
+    "upstream": ["drivers_dim"],
+    "downstream": ["bookings_fact"]
+  },
+  "daily_summary": {
+    "upstream": ["bookings_fact"],
+    "downstream": []
+  },
+  "drivers_dim": {
+    "upstream": [],
+    "downstream": ["bookings_fact", "fare_adjustments_fact"]
+  },
+  "passengers_dim": {
+    "upstream": [],
+    "downstream": ["bookings_fact"]
+  }
+}

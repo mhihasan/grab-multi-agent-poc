@@ -1,0 +1,27 @@
+[
+  {
+    "path": "pipelines/bookings/transform.py",
+    "line": 42,
+    "snippet": "    row['discount_pct'] = compute_discount(row['amount'], promo_code)"
+  },
+  {
+    "path": "pipelines/bookings/load.py",
+    "line": 17,
+    "snippet": "    INSERT INTO bookings_fact SELECT * FROM bookings_staging WHERE created_at >= :cutoff"
+  },
+  {
+    "path": "pipelines/fare/adjust.py",
+    "line": 88,
+    "snippet": "    fare_adjustments_fact.append({'booking_id': bid, 'delta_amount': delta})"
+  },
+  {
+    "path": "pipelines/daily/aggregate.py",
+    "line": 5,
+    "snippet": "    daily_summary = bookings_fact.groupby('date').agg({'booking_id': 'count', 'amount': 'sum'})"
+  },
+  {
+    "path": "pipelines/drivers/ingest.py",
+    "line": 23,
+    "snippet": "    drivers_dim = fetch_driver_profiles(api_client, since=last_run_ts)"
+  }
+]
